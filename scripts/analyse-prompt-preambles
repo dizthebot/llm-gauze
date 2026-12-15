@@ -289,6 +289,23 @@ def raw_request_body(record: dict) -> str | None:
     return body if isinstance(body, str) else None
 
 
+def request_class(record: dict) -> str:
+    """Return the request class used by the per-class baselines.
+
+    Copilot shapes track the ``x-initiator`` header rather than the client
+    version: ``user`` is chat/Ask and ``agent`` is agent mode.  Records without
+    a recognised initiator are reported as ``other`` so a mixed corpus can
+    still be compared per class.
+    """
+    headers = record.get("request_headers")
+    if not isinstance(headers, dict):
+        return "other"
+    initiator = headers.get("x-initiator")
+    if initiator in {"user", "agent"}:
+        return initiator
+    return "other"
+
+
 def request_body(record: dict) -> dict:
     body = raw_request_body(record)
     if body is None:
@@ -420,6 +437,109 @@ def apply_rules(body: dict, rules: list[dict]) -> tuple[dict, list[dict]]:
             kept.append(message)
         messages[:] = kept
     return transformed, changes
+
+
+def prompt_trim_entries(record: dict) -> list[dict]:
+    """Return the recorded ``prompt_trim`` change entries for a record."""
+    entries = record.get("prompt_trim")
+    if not isinstance(entries, list):
+        return []
+    return [
+        entry for entry in entries if isinstance(entry, dict) and entry.get("kind") == "prompt_trim"
+    ]
+
+
+def recorded_trimming_report(records: list[dict], rules: list[dict]) -> dict[str, Any]:
+    """Summarise trimming that was already applied (and recorded) at runtime.
+
+    This is the complement of :func:`apply_rules`: when the corpus was captured
+    with prompt trimming enabled, the forwarded ``request_body`` is post-trim
+    and the rule applications live in ``record.prompt_trim`` entries.  The
+    committed re-validation runbook uses this section for the
+    ``prompt_trim``-derived chat/Ask baseline.
+    """
+    rule_by_id = {str(rule.get("id")): rule for rule in rules if isinstance(rule, dict)}
+
+    chosen: dict[str, dict] = {}
+    for record in records:
+        request_id = record.get("request_id")
+        if request_id is None or request_id in chosen:
+            continue
+        if prompt_trim_entries(record):
+            chosen[request_id] = record
+
+    class_metrics: dict[str, dict[str, list[int]]] = defaultdict(lambda: defaultdict(list))
+    class_sequences: dict[str, Counter[str]] = defaultdict(Counter)
+    class_verify: dict[str, dict[str, int]] = defaultdict(
+        lambda: {
+            "checked": 0,
+            "replacements_present": 0,
+            "original_prose_absent": 0,
+            "failures": 0,
+        }
+    )
+
+    for record in chosen.values():
+        cls = request_class(record)
+        entries = prompt_trim_entries(record)
+        first = entries[0].get("chars_before")
+        last = entries[-1].get("chars_after")
+        if not (isinstance(first, int) and isinstance(last, int)):
+            continue
+
+        class_metrics[cls]["system_chars_before"].append(first)
+        class_metrics[cls]["system_chars_after"].append(last)
+        class_metrics[cls]["chars_saved"].append(first - last)
+        sequence = " -> ".join(str(entry.get("rule")) for entry in entries)
+        class_sequences[cls][sequence] += 1
+
+        body = request_body(record)
+        system = next(
+            (
+                message_content(message)
+                for message in body.get("messages", [])
+                if isinstance(message, dict) and message.get("role") == "system"
+            ),
+            "",
+        )
+
+        verify = class_verify[cls]
+        verify["checked"] += 1
+
+        replacements_present = True
+        original_prose_absent = True
+        for entry in entries:
+            rule = rule_by_id.get(str(entry.get("rule")))
+            if rule is None:
+                continue
+            replacement = rule.get("then", {}).get("replacement")
+            if isinstance(replacement, str) and replacement and replacement not in system:
+                replacements_present = False
+            if rule_matches(rule, {"role": "system", "content": system}):
+                original_prose_absent = False
+
+        if replacements_present:
+            verify["replacements_present"] += 1
+        if original_prose_absent:
+            verify["original_prose_absent"] += 1
+        if not (replacements_present and original_prose_absent):
+            verify["failures"] += 1
+
+    by_class: dict[str, dict[str, Any]] = {}
+    for cls in sorted(class_metrics):
+        metrics = class_metrics[cls]
+        by_class[cls] = {
+            "matched_requests": len(metrics["chars_saved"]),
+            "system_chars_before": summary(metrics["system_chars_before"]),
+            "system_chars_after": summary(metrics["system_chars_after"]),
+            "chars_saved": summary(metrics["chars_saved"]),
+            "rule_sequences": dict(class_sequences[cls].most_common()),
+            "forwarded_body_verification": dict(class_verify[cls]),
+        }
+    return {
+        "matched_requests": sum(item["matched_requests"] for item in by_class.values()),
+        "by_class": by_class,
+    }
 
 
 def validate_rules(document: dict) -> tuple[list[dict], list[str]]:
@@ -644,7 +764,18 @@ def main(argv: list[str] | None = None) -> int:
     applied_rule_requests: dict[str, set[str]] = defaultdict(set)
     rule_saved_per_match: dict[str, list[int]] = defaultdict(list)
 
+    class_requests: Counter[str] = Counter()
+    class_changed: Counter[str] = Counter()
+    class_content_saved: dict[str, list[int]] = defaultdict(list)
+    class_body_saved: dict[str, list[int]] = defaultdict(list)
+    class_request_share: dict[str, list[float]] = defaultdict(list)
+    class_content_share: dict[str, list[float]] = defaultdict(list)
+    class_rule_matched: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    class_rule_saved: dict[str, dict[str, list[int]]] = defaultdict(lambda: defaultdict(list))
+
     for request_id, body in bodies.items():
+        cls = request_class(unique[request_id])
+        class_requests[cls] += 1
         transformed, changes = apply_rules(body, rules)
         transformed_again, _ = apply_rules(transformed, rules)
         if json.dumps(transformed, sort_keys=True, ensure_ascii=False) != json.dumps(
@@ -661,6 +792,8 @@ def main(argv: list[str] | None = None) -> int:
             rule_chars_saved[rule_id] += saved
             rule_chars_before[rule_id] += int(change["chars_before"])
             rule_saved_per_match[rule_id].append(saved)
+            class_rule_matched[rule_id][cls].add(request_id)
+            class_rule_saved[rule_id][cls].append(saved)
 
         before_content = sum(
             len(message_content(message))
@@ -675,14 +808,21 @@ def main(argv: list[str] | None = None) -> int:
         saved = before_content - after_content
         if saved:
             changed_requests += 1
+            class_changed[cls] += 1
         content_saved.append(saved)
         content_share.append(saved / before_content if before_content else 0.0)
+        class_content_saved[cls].append(saved)
+        class_content_share[cls].append(saved / before_content if before_content else 0.0)
         original_body = raw_request_body(unique[request_id])
         serialised = json.dumps(transformed, ensure_ascii=False, separators=(",", ":"))
         if original_body is not None:
             body_saved.append(len(original_body) - len(serialised))
+            class_body_saved[cls].append(len(original_body) - len(serialised))
         if original_body:
             request_share.append((len(original_body) - len(serialised)) / len(original_body))
+            class_request_share[cls].append(
+                (len(original_body) - len(serialised)) / len(original_body)
+            )
         messages = [m for m in body.get("messages", []) if isinstance(m, dict)]
         system_content = next(
             (message_content(m) for m in messages if m.get("role") == "system"), ""
@@ -782,6 +922,18 @@ def main(argv: list[str] | None = None) -> int:
     rules_report = []
     for rule in rules:
         rule_id = str(rule.get("id"))
+        by_class: dict[str, dict[str, Any]] = {}
+        for cls in sorted(class_requests):
+            matched_requests = len(class_rule_matched[rule_id].get(cls, set()))
+            denominator = class_requests[cls]
+            per_class_saved = class_rule_saved[rule_id].get(cls, [])
+            by_class[cls] = {
+                "matched_requests": matched_requests,
+                "match_rate": (round(matched_requests / denominator, 6) if denominator else 0.0),
+                "median_chars_saved_per_matched_request": statistics.median(per_class_saved)
+                if per_class_saved
+                else 0,
+            }
         rules_report.append(
             {
                 "id": rule_id,
@@ -801,8 +953,24 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 if rule_saved_per_match[rule_id]
                 else 0,
+                "by_class": by_class,
             }
         )
+
+    request_classes: dict[str, dict[str, Any]] = {}
+    for cls in sorted(class_requests):
+        request_classes[cls] = {
+            "requests": class_requests[cls],
+            "saving": {
+                "requests_changed": class_changed[cls],
+                "content_chars_saved": summary(class_content_saved[cls]),
+                "body_chars_saved": summary(class_body_saved[cls]),
+                "share_of_request_body": summary(class_request_share[cls]),
+                "share_of_message_content": summary(class_content_share[cls]),
+            },
+        }
+
+    recorded_trimming = recorded_trimming_report(records, rules)
 
     report = {
         "command": shlex.join([program, *raw_argv]),
@@ -839,12 +1007,16 @@ def main(argv: list[str] | None = None) -> int:
             "preamble_share_of_trimmed_body_after": "post-trim preamble divided by the trimmed serialised request body",
             "missing_request_body": "records whose request_body is absent, null or not a string; excluded from body-size statistics and counted per file and in totals",
             "stable_prefix": "longest common prefix of concatenated message contents for consecutive requests in one conversation (x-interaction-id), plus the prefix common to all requests",
+            "request_class": "the request's x-initiator header: user (chat/Ask), agent (agent mode), or other when absent/unrecognised",
+            "recorded_trimming": "summary of prompt_trim entries recorded on the forwarded request, used for corpora captured with trimming enabled",
         },
         "taxonomy": taxonomy,
         "request_sizes": {key: summary(values) for key, values in request_sizes.items()},
         "stable_prefix_before": before_prefix,
         "stable_prefix_after": after_prefix,
         "rules": rules_report,
+        "request_classes": request_classes,
+        "recorded_trimming": recorded_trimming,
         "saving": {
             "requests_changed": changed_requests,
             "content_chars_saved": summary(content_saved),
