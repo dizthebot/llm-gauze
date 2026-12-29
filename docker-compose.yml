@@ -31,3 +31,9 @@ services:
       # gitignored; `config/prompt_rules.example.json` is the starter set).
       - ./config:/app/config:ro
     restart: unless-stopped
+    networks:
+      - ai-eval-net
+      
+networks:
+  ai-eval-net:
+    external: true

@@ -30,6 +30,8 @@ services:
       # Operator-supplied prompt-trim rules, read-only in the container.
       - ./config:/app/config:ro
     restart: unless-stopped
+    networks:
+      - ai-eval-net
 
   # Test image + suite: the same environment CI runs (Option 3, docker all the
   # way). Gated behind the `dev` profile so `docker compose up` (which starts
@@ -59,3 +61,7 @@ services:
       - ./.env.example:/app/.env.example
       - ./docs:/app/docs
     command: pytest
+
+networks:
+  ai-eval-net:
+    external: true

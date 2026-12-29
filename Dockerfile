@@ -13,6 +13,10 @@ RUN pip install --no-cache-dir --require-hashes -r requirements.lock
 # Test image: adds dev dependencies and the test suite. `source/` is copied as
 # a directory (not flattened) so `pythonpath = ["source"]` in pyproject.toml
 # resolves identically here and in local development.
+
+RUN apt update -y
+RUN apt install -y curl
+
 FROM base AS test
 
 COPY requirements-dev.lock .
